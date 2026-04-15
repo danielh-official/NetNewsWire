@@ -45,6 +45,7 @@ enum CloudKitAccountDelegateError: LocalizedError, Sendable {
 
 	private let accountZone: CloudKitAccountZone
 	private let articlesZone: CloudKitArticlesZone
+	private let articleContentZone: CloudKitArticleContentZone
 	private let syncArticleContentForUnreadArticles: @Sendable () -> Bool
 
 	private let mainThreadOperationQueue = MainThreadOperationQueue()
@@ -88,7 +89,8 @@ enum CloudKitAccountDelegateError: LocalizedError, Sendable {
 		}
 		self.syncArticleContentForUnreadArticles = syncArticleContentForUnreadArticles
 		self.accountZone = CloudKitAccountZone(container: container)
-		self.articlesZone = CloudKitArticlesZone(container: container, syncArticleContentForUnreadArticles: syncArticleContentForUnreadArticles)
+		self.articlesZone = CloudKitArticlesZone(container: container)
+		self.articleContentZone = CloudKitArticleContentZone(container: container, syncArticleContentForUnreadArticles: syncArticleContentForUnreadArticles)
 
 		let databaseFilePath = (dataFolder as NSString).appendingPathComponent("Sync.sqlite3")
 		self.syncDatabase = SyncDatabase(databasePath: databaseFilePath)
@@ -104,7 +106,7 @@ enum CloudKitAccountDelegateError: LocalizedError, Sendable {
 	func receiveRemoteNotification(for account: Account, userInfo: [AnyHashable: Any]) async {
 		Self.logger.debug("CloudKitAccountDelegate: \(#function, privacy: .public)")
 		await withCheckedContinuation { continuation in
-			let op = CloudKitRemoteNotificationOperation(accountZone: accountZone, articlesZone: articlesZone, userInfo: userInfo)
+			let op = CloudKitRemoteNotificationOperation(accountZone: accountZone, articlesZone: articlesZone, articleContentZone: articleContentZone, userInfo: userInfo)
 			op.completionBlock = { _ in
 				Self.logger.debug("CloudKitAccountDelegate: \(#function, privacy: .public) did complete")
 				continuation.resume()
@@ -455,7 +457,8 @@ enum CloudKitAccountDelegateError: LocalizedError, Sendable {
 		}
 
 		accountZone.delegate = CloudKitAcountZoneDelegate(account: account, articlesZone: articlesZone)
-		articlesZone.delegate = CloudKitArticlesZoneDelegate(account: account, database: syncDatabase, articlesZone: articlesZone, syncErrorHandler: syncErrorHandler)
+		articlesZone.delegate = CloudKitArticlesZoneDelegate(account: account, database: syncDatabase, syncErrorHandler: syncErrorHandler)
+		articleContentZone.delegate = CloudKitArticleContentZoneDelegate(account: account, syncErrorHandler: syncErrorHandler)
 
 		syncDatabase.resetAllSelectedForProcessing()
 
@@ -475,6 +478,7 @@ enum CloudKitAccountDelegateError: LocalizedError, Sendable {
 			}
 			accountZone.subscribeToZoneChanges()
 			articlesZone.subscribeToZoneChanges()
+			articleContentZone.subscribeToZoneChanges()
 		}
 
 	}
@@ -483,6 +487,7 @@ enum CloudKitAccountDelegateError: LocalizedError, Sendable {
 		Self.logger.debug("CloudKitAccountDelegate: \(#function, privacy: .public)")
 		accountZone.resetChangeToken()
 		articlesZone.resetChangeToken()
+		articleContentZone.resetChangeToken()
 		Self.logger.debug("CloudKitAccountDelegate: \(#function, privacy: .public) did complete")
 	}
 
@@ -500,8 +505,42 @@ enum CloudKitAccountDelegateError: LocalizedError, Sendable {
 		guard let account else {
 			throw CloudKitAccountDelegateError.unknown
 		}
+
+		func makeStats(_ statusScan: CloudKitArticlesZone.StatusRecordScanResult? = nil, _ articleScan: CloudKitArticleContentZone.ArticleRecordScanResult? = nil) -> CloudKitStats {
+			CloudKitStats(
+				statusCount: statusScan?.total ?? 0,
+				starredStatusCount: statusScan?.starred ?? 0,
+				unreadStatusCount: statusScan?.unread ?? 0,
+				readStatusCount: statusScan?.read ?? 0,
+				staleStatusCount: statusScan?.stale ?? 0,
+				articleCount: articleScan?.total ?? 0,
+				starredArticleCount: articleScan?.starred ?? 0,
+				unreadArticleCount: articleScan?.unread ?? 0,
+				readArticleCount: (articleScan?.read ?? 0) + (articleScan?.orphaned ?? 0)
+			)
+		}
+
 		do {
-			return try await articlesZone.fetchStats(account: account, progress: progress)
+			progress(makeStats())
+
+			let statusScan = try await articlesZone.scanStatusRecords { partialStatusScan in
+				progress(makeStats(partialStatusScan))
+			}
+
+			try Task.checkCancellation()
+			progress(makeStats(statusScan))
+
+			let contentScan = try await articleContentZone.scanArticleContentRecords(statusByRecordID: statusScan.statusByRecordID) { partialContentScan in
+				progress(makeStats(statusScan, partialContentScan))
+			}
+
+			articleContentZone.scanCache = CloudKitArticleContentZone.ScanCache(
+				creationDate: Date(),
+				contentRecordIDByStatusID: contentScan.contentRecordIDByStatusID,
+				orphanedContentRecordIDs: contentScan.orphanedContentRecordIDs
+			)
+
+			return makeStats(statusScan, contentScan)
 		} catch {
 			Self.logger.error("CloudKitAccountDelegate: fetchCloudKitStats error: \(error)")
 			postSyncError(error, account: account, operation: "Fetching iCloud stats")
@@ -515,7 +554,8 @@ enum CloudKitAccountDelegateError: LocalizedError, Sendable {
 		}
 		let syncUnreadContent = AccountManager.shared.syncArticleContentForUnreadArticles
 		do {
-			try await articlesZone.cleanUpRecordsUsingCache(account: account, syncUnreadContent: syncUnreadContent, dryRun: dryRun, deleteStaleRecords: false, progress: progress)
+			let statusByRecordID = try await articlesZone.fetchStatusRecordMap()
+			try await articleContentZone.cleanUpRecordsUsingCache(statusByRecordID: statusByRecordID, syncUnreadContent: syncUnreadContent, dryRun: dryRun, deleteStaleRecords: false, progress: progress)
 		} catch {
 			Self.logger.error("CloudKitAccountDelegate: cleanUpCloudKit error: \(error)")
 			postSyncError(error, account: account, operation: "Cleaning up iCloud records")
@@ -577,7 +617,7 @@ private extension CloudKitAccountDelegate {
 			Self.logger.debug("CloudKitAccountDelegate: \(#function, privacy: .public) did complete")
 		}
 
-		syncProgress.addTasks(3)
+		syncProgress.addTasks(4)
 
 		do {
 			try await accountZone.fetchChangesInZone()
@@ -601,6 +641,15 @@ private extension CloudKitAccountDelegate {
 			syncProgress.completeTask()
 		} catch {
 			postSyncError(error, account: account, operation: "Refreshing article status")
+			syncProgress.reset()
+			throw error
+		}
+
+		do {
+			try await articleContentZone.refreshArticleContent()
+			syncProgress.completeTask()
+		} catch {
+			postSyncError(error, account: account, operation: "Refreshing article content")
 			syncProgress.reset()
 			throw error
 		}
@@ -762,10 +811,15 @@ private extension CloudKitAccountDelegate {
 				do {
 					try await articlesZone.fetchChangesInZone()
 				} catch {
-					Self.logger.error("CloudKitAccountDelegate: fetchChangesInZone error: \(error.localizedDescription)")
+					Self.logger.error("CloudKitAccountDelegate: fetchChangesInZone (articles) error: \(error.localizedDescription)")
 					if let account = self.account {
 						postSyncError(error, account: account, operation: "Fetching zone changes")
 					}
+				}
+				do {
+					try await articleContentZone.fetchChangesInZone()
+				} catch {
+					Self.logger.error("CloudKitAccountDelegate: fetchChangesInZone (articleContent) error: \(error.localizedDescription)")
 				}
 			} catch {
 				Self.logger.error("CloudKitAccountDelegate: \(#function, privacy: .public) error: \(error.localizedDescription)")
@@ -821,6 +875,7 @@ private extension CloudKitAccountDelegate {
 		try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
 			let op = CloudKitSendStatusOperation(account: account,
 												 articlesZone: articlesZone,
+												 articleContentZone: articleContentZone,
 												 database: syncDatabase,
 												 syncArticleContentForUnreadArticles: syncArticleContentForUnreadArticles,
 												 syncErrorHandler: syncErrorHandler)
@@ -861,13 +916,23 @@ private extension CloudKitAccountDelegate {
 
 		do {
 			try await articlesZone.deleteArticles(feedExternalID)
-			feed.dropConditionalGetInfo()
 			syncProgress.completeTask()
 		} catch {
 			syncProgress.completeTask()
 			postSyncError(error, account: account, operation: "Removing feed articles")
 			throw error
 		}
+
+		// Delete article content records from the content zone. Errors here are non-fatal —
+		// the weekly cleanup will catch any orphaned records.
+		if let feedURL = feed.url as String? {
+			do {
+				try await articleContentZone.deleteArticleContent(feedURL: feedURL)
+			} catch {
+				Self.logger.error("CloudKitAccountDelegate: deleteArticleContent error (non-fatal): \(error.localizedDescription, privacy: .public)")
+			}
+		}
+		feed.dropConditionalGetInfo()
 	}
 
 	// MARK: - Record Cleanup
@@ -896,7 +961,8 @@ private extension CloudKitAccountDelegate {
 		Self.logger.info("CloudKitAccountDelegate: running weekly record cleanup")
 		do {
 			let syncUnreadContent = AccountManager.shared.syncArticleContentForUnreadArticles
-			let deleted = try await articlesZone.cleanUpRecords(account: account, syncUnreadContent: syncUnreadContent, dryRun: false, deleteStaleRecords: false)
+			let statusByRecordID = try await articlesZone.fetchStatusRecordMap()
+			let deleted = try await articleContentZone.cleanUpContentRecords(statusByRecordID: statusByRecordID, syncUnreadContent: syncUnreadContent, dryRun: false)
 			Self.logger.info("CloudKitAccountDelegate: weekly cleanup deleted \(deleted, privacy: .public) records")
 		} catch {
 			Self.logger.error("CloudKitAccountDelegate: weekly cleanup error: \(error.localizedDescription, privacy: .public)")

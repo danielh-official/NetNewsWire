@@ -18,14 +18,16 @@ final class CloudKitSendStatusOperation: MainThreadOperation, @unchecked Sendabl
 	private let blockSize = 150
 	private weak var account: Account?
 	private weak var articlesZone: CloudKitArticlesZone?
+	private weak var articleContentZone: CloudKitArticleContentZone?
 	private var syncDatabase: SyncDatabase
 	private let syncArticleContentForUnreadArticles: @Sendable () -> Bool
 	private static let logger = cloudKitLogger
 	let syncErrorHandler: CloudKitSyncErrorHandler?
 
-	init(account: Account, articlesZone: CloudKitArticlesZone, database: SyncDatabase, syncArticleContentForUnreadArticles: @escaping @Sendable () -> Bool, syncErrorHandler: CloudKitSyncErrorHandler?) {
+	init(account: Account, articlesZone: CloudKitArticlesZone, articleContentZone: CloudKitArticleContentZone, database: SyncDatabase, syncArticleContentForUnreadArticles: @escaping @Sendable () -> Bool, syncErrorHandler: CloudKitSyncErrorHandler?) {
 		self.account = account
 		self.articlesZone = articlesZone
+		self.articleContentZone = articleContentZone
 		self.syncDatabase = database
 		self.syncArticleContentForUnreadArticles = syncArticleContentForUnreadArticles
 		self.syncErrorHandler = syncErrorHandler
@@ -65,7 +67,7 @@ final class CloudKitSendStatusOperation: MainThreadOperation, @unchecked Sendabl
 
 	/// Returns true if processing should stop.
 	func processStatuses(_ syncStatuses: [SyncStatus]) async -> Bool {
-		guard let account, let articlesZone else {
+		guard let account, let articlesZone, let articleContentZone else {
 			return true
 		}
 
@@ -97,6 +99,7 @@ final class CloudKitSendStatusOperation: MainThreadOperation, @unchecked Sendabl
 		} else {
 			do {
 				try await articlesZone.modifyArticles(statusUpdates)
+				try await articleContentZone.modifyArticleContent(statusUpdates)
 				try? await syncDatabase.deleteSelectedForProcessing(Set(statusUpdates.map({ $0.articleID })))
 				return false
 			} catch {
